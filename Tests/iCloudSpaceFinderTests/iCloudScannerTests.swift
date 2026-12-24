@@ -77,6 +77,108 @@ import Testing
         }
     }
 
+    @Test func followsICloudSyncedDesktopAndDocumentsSymlinks() async throws {
+        try await withTemporaryDirectory { base in
+            let home = base.appendingPathComponent("home", isDirectory: true)
+            let cloudDocs = base.appendingPathComponent("cloudDocs", isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: cloudDocs, withIntermediateDirectories: true)
+
+            // The synced folders live in the home directory...
+            try writeFile(in: home, "Documents/Zoom/Big.mp4", bytes: 5_000)
+            try writeFile(in: home, "Documents/Note.txt", bytes: 100)
+            try writeFile(in: home, "Desktop/Screenshot.png", bytes: 200)
+            try writeFile(in: home, "Documents/Report.pages/index.xml", bytes: 700)
+
+            // ...and iCloud Drive exposes them as symlinks at the cloudDocs root.
+            try FileManager.default.createSymbolicLink(
+                at: cloudDocs.appendingPathComponent("Documents"),
+                withDestinationURL: home.appendingPathComponent("Documents", isDirectory: true)
+            )
+            try FileManager.default.createSymbolicLink(
+                at: cloudDocs.appendingPathComponent("Desktop"),
+                withDestinationURL: home.appendingPathComponent("Desktop", isDirectory: true)
+            )
+            try writeFile(in: cloudDocs, "Booking.pdf", bytes: 50)
+
+            // Any other symlink at the root must not be followed.
+            try FileManager.default.createSymbolicLink(
+                at: cloudDocs.appendingPathComponent("Elsewhere"),
+                withDestinationURL: home.appendingPathComponent("Documents", isDirectory: true)
+            )
+
+            let scanner = iCloudScanner(cloudDocsRoot: cloudDocs, homeDirectory: home)
+            let result = try await scanner.scan(root: cloudDocs)
+
+            #expect(
+                result.items.map(\.name).sorted()
+                    == ["Big.mp4", "Booking.pdf", "Note.txt", "Report.pages", "Screenshot.png"]
+            )
+            #expect(result.items.first { $0.name == "Big.mp4" }?.relativePath == "Documents/Zoom/Big.mp4")
+            #expect(result.items.first { $0.name == "Big.mp4" }?.relativeDirectoryPath == "Documents/Zoom")
+            #expect(result.items.first { $0.name == "Screenshot.png" }?.relativePath == "Desktop/Screenshot.png")
+            #expect(result.items.first { $0.name == "Report.pages" }?.relativePath == "Documents/Report.pages")
+            #expect(result.items.first { $0.name == "Report.pages" }?.size == 700)
+            #expect(result.items.reduce(Int64(0)) { $0 + $1.size } == 6_050)
+        }
+    }
+
+    @Test func syncedSymlinksKeepContainerPrefixWhenScanningMobileDocuments() async throws {
+        try await withTemporaryDirectory { base in
+            let home = base.appendingPathComponent("home", isDirectory: true)
+            let mobileDocuments = base.appendingPathComponent("Mobile Documents", isDirectory: true)
+            let cloudDocs = mobileDocuments.appendingPathComponent("com~apple~CloudDocs", isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: cloudDocs, withIntermediateDirectories: true)
+
+            try writeFile(in: home, "Documents/Big.mp4", bytes: 1_000)
+            try FileManager.default.createSymbolicLink(
+                at: cloudDocs.appendingPathComponent("Documents"),
+                withDestinationURL: home.appendingPathComponent("Documents", isDirectory: true)
+            )
+
+            let scanner = iCloudScanner(cloudDocsRoot: cloudDocs, homeDirectory: home)
+            let result = try await scanner.scan(root: mobileDocuments)
+
+            #expect(result.items.count == 1)
+            #expect(result.items.first?.relativePath == "com~apple~CloudDocs/Documents/Big.mp4")
+        }
+    }
+
+    @Test func syncedFolderDetectionRejectsOtherSymlinks() async throws {
+        try await withTemporaryDirectory { base in
+            let home = base.appendingPathComponent("home", isDirectory: true)
+            let cloudDocs = base.appendingPathComponent("cloudDocs", isDirectory: true)
+            let elsewhere = base.appendingPathComponent("elsewhere", isDirectory: true)
+            let docsInHome = home.appendingPathComponent("Documents", isDirectory: true)
+            let docsElsewhere = elsewhere.appendingPathComponent("Documents", isDirectory: true)
+            for dir in [docsInHome, cloudDocs, elsewhere, docsElsewhere] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            // Recognised: cloudDocs/Documents -> ~/Documents
+            let valid = cloudDocs.appendingPathComponent("Documents")
+            try FileManager.default.createSymbolicLink(at: valid, withDestinationURL: docsInHome)
+            #expect(iCloudScanner.syncedFolderDestination(for: valid, cloudDocsRoot: cloudDocs, homeDirectory: home) != nil)
+
+            // Rejected: right name at the cloudDocs root, but pointing somewhere else.
+            let badTargetDir = base.appendingPathComponent("cloudDocs2", isDirectory: true)
+            try FileManager.default.createDirectory(at: badTargetDir, withIntermediateDirectories: true)
+            let badTarget = badTargetDir.appendingPathComponent("Documents")
+            try FileManager.default.createSymbolicLink(at: badTarget, withDestinationURL: docsElsewhere)
+            #expect(iCloudScanner.syncedFolderDestination(for: badTarget, cloudDocsRoot: badTargetDir, homeDirectory: home) == nil)
+
+            // Rejected: right target, but not at the cloudDocs root.
+            let notAtRoot = elsewhere.appendingPathComponent("Documents")
+            #expect(iCloudScanner.syncedFolderDestination(for: notAtRoot, cloudDocsRoot: cloudDocs, homeDirectory: home) == nil)
+
+            // Rejected: right location and target, but a different name.
+            let wrongName = cloudDocs.appendingPathComponent("Desktop")
+            try FileManager.default.createSymbolicLink(at: wrongName, withDestinationURL: docsInHome)
+            #expect(iCloudScanner.syncedFolderDestination(for: wrongName, cloudDocsRoot: cloudDocs, homeDirectory: home) == nil)
+        }
+    }
+
     @Test func missingRootThrowsRootNotFound() async throws {
         try await withTemporaryDirectory { dir in
             let missing = dir.appendingPathComponent("does-not-exist")

@@ -13,6 +13,7 @@ A lightweight, native macOS SwiftUI utility that scans your local iCloud Drive f
 - **Off-main-thread & cancellable** — an `actor`-isolated scanner runs via Swift Concurrency, checks `Task.isCancelled` throughout, and throttles UI progress updates to every 100 entries or 100 ms.
 - **Resilient** — unreadable subdirectories are skipped via the enumerator error handler; partial failures don't abort the scan.
 - **Scan targets** — default `~/Library/Mobile Documents/com~apple~CloudDocs/`, or toggle **Include App Containers** to scan all of `~/Library/Mobile Documents/` (Pages, Keynote, Obsidian, third-party containers).
+- **Synced Desktop & Documents** — when iCloud's "Desktop & Documents Folders" feature is on, macOS exposes `~/Desktop` and `~/Documents` inside `com~apple~CloudDocs` as symlinks (and `FileManager`'s enumerator does not report them). The scanner detects these two symlinks explicitly and scans those folders, so their files appear as `Desktop/…` and `Documents/…`. Every other symlink is skipped.
 - **Results table** (`SwiftUI.Table`) — sortable **Name** (file/package icon), **Location** (relative folder path), **Size** (default: descending), **Status** (pill badge), **Modified**; search by file name or relative path; status filter **All / Cloud-only / Local**.
 - **Summary strip** — total logical size, item count, and Local / Cloud-only / Partial breakdown, plus scan duration and skipped-entry count.
 - **Row actions** (context menu + double-click):
@@ -51,7 +52,7 @@ Or open `Package.swift` in Xcode and run the **iCloudSpaceFinder** scheme. If yo
 ### Tests
 
 ```bash
-./scripts/test.sh                 # 13 Swift Testing tests (scanner + view model)
+./scripts/test.sh                 # 16 Swift Testing tests (scanner + view model)
 ```
 
 `scripts/test.sh` wraps `swift test` and adds the framework/rpath flags the Command Line Tools–only toolchain needs to load the bundled `Testing.framework`; on a full Xcode toolchain it simply runs `swift test`.
@@ -78,7 +79,7 @@ Notes:
 | No content access | No `Data(contentsOf:)`, `FileHandle`, `NSImage(contentsOf:)`, QuickLook, hashing, or previews anywhere in the app target |
 | Logical size | `.fileSizeKey` only (`fileSize`), never `.totalFileAllocatedSizeKey` |
 | Packages | On `isPackageKey == true`: `enumerator.skipDescendants()` on the outer enumerator; a nested enumerator sums `.fileSizeKey` of every regular descendant file (hidden included) and aggregates descendant storage statuses |
-| Symlinks | Skipped entirely (not followed) |
+| Symlinks | Not followed, with one deliberate exception: the iCloud Drive `Desktop` and `Documents` symlinks at the `com~apple~CloudDocs` root that resolve to `~/Desktop` / `~/Documents` are walked as synced folders (`Desktop/…`, `Documents/…`). All other symlinks are skipped |
 | Hidden files | Skipped at the scan root via `.skipsHiddenFiles` (hidden descendants of packages still count toward the package size) |
 | Unreadable subdirectories | Enumerator `errorHandler` increments a skipped counter and returns `true` to continue |
 | Root permission errors | Root preflight (`contentsOfDirectory`) maps `NSFileReadNoPermissionError` / `EACCES` / `EPERM` to `ScanError.permissionDenied`, surfaced as the Full Disk Access prompt |
@@ -131,6 +132,18 @@ Notes:
 - Search field matches file name **or** relative path (case-insensitive)
 - Toggle **Include App Containers** before scanning to switch between `com~apple~CloudDocs` and all of `~/Library/Mobile Documents`
 
+## Scope: "Total size" vs. iCloud storage usage
+
+**Total size** is the sum of the logical sizes of every file/package found in the scanned folder. It is **not** the "X of 50 GB used" number shown in System Settings → iCloud → Storage, because that figure also includes iCloud data that does not live in `~/Library/Mobile Documents/`:
+
+| Included in the app's total | Not included (not part of iCloud Drive) |
+| --- | --- |
+| Visible iCloud Drive files (`com~apple~CloudDocs`, including all subfolders) | iCloud Photos library (stored in `~/Pictures/Photos Library.photoslibrary` / iCloud) |
+| Synced `~/Desktop` and `~/Documents` (Desktop & Documents Folders) | iPhone/iPad backups (`~/Library/Application Support/MobileSync/Backup` / iCloud) |
+| App containers when **Include App Containers** is checked (`iCloud~com~…`, Pages, Numbers, Keynote, Obsidian, …) | iCloud Mail, Messages, Safari data, app CloudKit data, etc. |
+
+Also note that hidden entries at the scan root (e.g. `.DS_Store`, the hidden `.Trash` folder inside `Mobile Documents`) are skipped, so recently deleted items still in iCloud Drive's Trash are not counted. For a full per-category iCloud storage breakdown, use **System Settings → Apple Account → iCloud → Storage**.
+
 ## Notes & Limitations
 
 - Sizes are logical (iCloud) sizes formatted with `ByteCountFormatter` (`.file` style, decimal units, like Finder).
@@ -145,4 +158,4 @@ Notes:
 
 - `swift build` — debug, zero warnings
 - `./scripts/build-app.sh release` — builds, assembles, ad-hoc signs and verifies `build/iCloudSpaceFinder.app`
-- `./scripts/test.sh` — 13 tests in 2 suites pass (scanner: sizes/paths, hidden-file skipping, package summing, error mapping, cancellation, progress throttling; view model: default sort, summary, search, status filter, sorting, filter reset)
+- `./scripts/test.sh` — 16 tests in 2 suites pass (scanner: sizes/paths, hidden-file skipping, package summing, synced Desktop/Documents symlink handling, error mapping, cancellation, progress throttling; view model: default sort, summary, search, status filter, sorting, filter reset)

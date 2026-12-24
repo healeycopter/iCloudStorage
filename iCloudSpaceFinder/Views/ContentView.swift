@@ -220,7 +220,8 @@ private struct SummaryStrip: View {
                 title: "Total size",
                 value: ScannedItem.formatBytes(summary.totalBytes),
                 icon: "externaldrive",
-                tint: .primary
+                tint: .primary,
+                help: "Logical size of every file found in the scanned folder. iCloud Photos, device backups, Mail, and Messages are not part of iCloud Drive and are not included."
             )
             SummaryMetric(
                 title: "Items",
@@ -297,6 +298,7 @@ private struct SummaryMetric: View {
     let value: String
     let icon: String
     let tint: Color
+    var help: String = ""
 
     var body: some View {
         HStack(spacing: 6) {
@@ -316,6 +318,7 @@ private struct SummaryMetric: View {
         }
         .fixedSize()
         .accessibilityElement(children: .combine)
+        .help(help.isEmpty ? title : help)
     }
 }
 

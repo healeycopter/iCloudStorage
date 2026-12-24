@@ -111,6 +111,21 @@ private struct StatusAggregate {
 /// - Runs off the main thread (actor executor) and cooperatively checks `Task.isCancelled`.
 actor iCloudScanner {
     private let fileManager = FileManager.default
+    private let cloudDocsRoot: URL
+    private let homeDirectory: URL
+
+    /// - Parameters:
+    ///   - cloudDocsRoot: The iCloud Drive root (`com~apple~CloudDocs`). Used to recognise the
+    ///     iCloud-managed `Desktop` / `Documents` symlinks created by the
+    ///     "Desktop & Documents Folders" sync feature.
+    ///   - homeDirectory: The user's home directory (used to validate those symlinks).
+    init(
+        cloudDocsRoot: URL = ICloudLocation.cloudDocsRoot,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) {
+        self.cloudDocsRoot = cloudDocsRoot.standardizedFileURL
+        self.homeDirectory = homeDirectory.standardizedFileURL
+    }
 
     private static let resourceKeys: Set<URLResourceKey> = [
         .fileSizeKey,
@@ -189,16 +204,37 @@ actor iCloudScanner {
 
         var lastReportDate = Date.distantPast
         var itemsSinceReport = 0
-        var lastSeenName = ""
         let reportItemInterval = 100
         let reportTimeInterval: TimeInterval = 0.1
 
-        // 3. Walk the tree. The enumerator itself is directory-asynchronous and reads
-        //    metadata only; no file contents are touched.
-        for case let url as URL in enumerator {
-            if Task.isCancelled { throw CancellationError() }
+        // Resolved targets of iCloud-synced Desktop/Documents folders already walked.
+        var visitedSyncedFolders: Set<String> = []
 
-            lastSeenName = url.lastPathComponent
+        // Throttle UI progress updates: every 100 entries or 100 ms.
+        func reportProgress(currentItemName: String) {
+            itemsSinceReport += 1
+            let now = Date()
+            if itemsSinceReport >= reportItemInterval || now.timeIntervalSince(lastReportDate) >= reportTimeInterval {
+                lastReportDate = now
+                itemsSinceReport = 0
+                progress(ScanProgress(
+                    scannedCount: scannedCount,
+                    itemsFound: items.count,
+                    bytesFound: bytesFound,
+                    currentItemName: currentItemName
+                ))
+            }
+        }
+
+        // Processes one entry from any enumerator. `relativePath` is the path shown in the
+        // UI; it differs from the URL path for files inside iCloud's synced
+        // Desktop/Documents folders (e.g. `Documents/Zoom/video.mp4`).
+        func processEntry(
+            at url: URL,
+            relativePath: String,
+            enumerator: FileManager.DirectoryEnumerator
+        ) throws {
+            if Task.isCancelled { throw CancellationError() }
 
             do {
                 let values = try url.resourceValues(forKeys: keys)
@@ -210,7 +246,10 @@ actor iCloudScanner {
                 let isRegularFile = values.isRegularFile ?? false
 
                 if isSymlink {
-                    // Never follow symlinks: they contribute no iCloud size of their own.
+                    // Symlinks are never followed here: they contribute no iCloud size of
+                    // their own and could point outside the scan root. iCloud Drive's synced
+                    // Desktop/Documents symlinks are not reported by the enumerator at all, so
+                    // they are detected and walked explicitly in scanSyncedFolders().
                 } else if isDirectory {
                     if isPackage {
                         // Packages are reported as one logical item. Sum their descendants'
@@ -218,7 +257,7 @@ actor iCloudScanner {
                         enumerator.skipDescendants()
                         if let package = try scanPackage(
                             at: url,
-                            root: rootURL,
+                            relativePath: relativePath,
                             keys: keys,
                             skipped: skipped
                         ) {
@@ -232,7 +271,7 @@ actor iCloudScanner {
                     let item = ScannedItem(
                         url: url,
                         name: url.lastPathComponent,
-                        relativePath: Self.relativePath(of: url, under: rootURL),
+                        relativePath: relativePath,
                         size: size,
                         isPackage: false,
                         status: StorageStatus.from(downloadingStatus: values.ubiquitousItemDownloadingStatus),
@@ -247,22 +286,76 @@ actor iCloudScanner {
                 // Metadata unreadable (permission denied, vanished file, …): skip this entry.
                 skipped.increment()
             }
+        }
 
-            // 4. Throttle UI progress updates: every 100 entries or 100 ms.
-            itemsSinceReport += 1
-            let now = Date()
-            if itemsSinceReport >= reportItemInterval || now.timeIntervalSince(lastReportDate) >= reportTimeInterval {
-                lastReportDate = now
-                itemsSinceReport = 0
-                progress(ScanProgress(
-                    scannedCount: scannedCount,
-                    itemsFound: items.count,
-                    bytesFound: bytesFound,
-                    currentItemName: lastSeenName
-                ))
+        // iCloud Drive's "Desktop & Documents Folders" feature exposes ~/Desktop and
+        // ~/Documents inside com~apple~CloudDocs as symlinks. FileManager's enumerator does
+        // not report those symlinks at all, so when the scan root is iCloud Drive (or one of
+        // its ancestors, e.g. all of Mobile Documents) they are detected and walked here.
+        // Only symlinks at the cloudDocs root resolving to the matching home folder qualify.
+        func scanSyncedFolders() throws {
+            let rootComponents = rootURL.standardizedFileURL.pathComponents
+            let cloudComponents = cloudDocsRoot.standardizedFileURL.pathComponents
+
+            guard cloudComponents.count >= rootComponents.count,
+                  Array(cloudComponents.prefix(rootComponents.count)) == rootComponents else {
+                return
+            }
+
+            for name in ["Desktop", "Documents"] {
                 if Task.isCancelled { throw CancellationError() }
+
+                let linkURL = cloudDocsRoot.appendingPathComponent(name, isDirectory: true)
+                guard let target = Self.syncedFolderDestination(
+                    for: linkURL,
+                    cloudDocsRoot: cloudDocsRoot,
+                    homeDirectory: homeDirectory
+                ), visitedSyncedFolders.insert(target.path).inserted else {
+                    continue
+                }
+
+                guard let subEnumerator = fileManager.enumerator(
+                    at: target,
+                    includingPropertiesForKeys: Self.resourceKeyArray,
+                    options: [.skipsHiddenFiles],
+                    errorHandler: { _, _ in
+                        skipped.increment()
+                        return true
+                    }
+                ) else {
+                    continue
+                }
+
+                let prefix = Self.relativePath(of: linkURL, under: rootURL)
+                for case let childURL as URL in subEnumerator {
+                    if Task.isCancelled { throw CancellationError() }
+
+                    let childRelativePath = prefix + "/" + Self.relativePath(of: childURL, under: target)
+                    try processEntry(
+                        at: childURL,
+                        relativePath: childRelativePath,
+                        enumerator: subEnumerator
+                    )
+                    reportProgress(currentItemName: childURL.lastPathComponent)
+                }
             }
         }
+
+        // 3. Walk the tree. The enumerator is directory-asynchronous and reads metadata only;
+        //    no file contents are touched.
+        for case let url as URL in enumerator {
+            if Task.isCancelled { throw CancellationError() }
+
+            try processEntry(
+                at: url,
+                relativePath: Self.relativePath(of: url, under: rootURL),
+                enumerator: enumerator
+            )
+            reportProgress(currentItemName: url.lastPathComponent)
+        }
+
+        // 4. Add the contents of iCloud's synced Desktop/Documents folders.
+        try scanSyncedFolders()
 
         if Task.isCancelled { throw CancellationError() }
 
@@ -280,7 +373,7 @@ actor iCloudScanner {
     /// Hidden descendants are included in the summed size.
     private func scanPackage(
         at packageURL: URL,
-        root: URL,
+        relativePath: String,
         keys: Set<URLResourceKey>,
         skipped: SkippedCounter
     ) throws -> ScannedItem? {
@@ -336,7 +429,7 @@ actor iCloudScanner {
         return ScannedItem(
             url: packageURL,
             name: packageURL.lastPathComponent,
-            relativePath: Self.relativePath(of: packageURL, under: root),
+            relativePath: relativePath,
             size: totalSize,
             isPackage: true,
             status: status,
@@ -345,6 +438,37 @@ actor iCloudScanner {
     }
 
     // MARK: - Helpers
+
+    /// Returns the resolved folder URL when `symlinkURL` is one of iCloud Drive's synced
+    /// "Desktop" / "Documents" symlinks, and `nil` for every other symlink.
+    ///
+    /// When the "Desktop & Documents Folders" iCloud feature is enabled, macOS creates
+    /// `Desktop` and `Documents` symlinks at the root of `com~apple~CloudDocs` that point at
+    /// `~/Desktop` and `~/Documents`. Those folders are part of iCloud Drive, so the scanner
+    /// follows exactly these two symlinks — and only when they live at the iCloud Drive root
+    /// and resolve to the matching home-directory folder.
+    static func syncedFolderDestination(
+        for symlinkURL: URL,
+        cloudDocsRoot: URL,
+        homeDirectory: URL
+    ) -> URL? {
+        let name = symlinkURL.lastPathComponent
+        guard name == "Desktop" || name == "Documents" else { return nil }
+
+        let parent = symlinkURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let normalizedCloudDocsRoot = cloudDocsRoot.resolvingSymlinksInPath().standardizedFileURL
+        guard parent == normalizedCloudDocsRoot else { return nil }
+
+        let resolved = symlinkURL.resolvingSymlinksInPath().standardizedFileURL
+        let expected = homeDirectory
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .appendingPathComponent(name, isDirectory: true)
+            .standardizedFileURL
+        guard resolved == expected else { return nil }
+
+        return resolved
+    }
 
     /// Path relative to the scan root, e.g. `Projects/Designs/Logo.png`.
     private static func relativePath(of url: URL, under root: URL) -> String {
